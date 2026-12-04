@@ -39,6 +39,14 @@ class TestCanOpenPosition:
         ok, reason = pm.can_open_position('BTC/EUR', 200.0)
         assert not ok
 
+    def test_rejects_position_when_entry_fee_exceeds_available_cash(self, pm):
+        pm.cash = 10.02
+
+        ok, reason = pm.can_open_position('BTC/EUR', 10.0, entry_fee=0.03)
+
+        assert not ok
+        assert 'insufficient cash' in reason.lower()
+
 
 class TestMultiPositionPerSymbol:
     """Tests for multiple positions per symbol (scalping mode)."""
@@ -105,6 +113,15 @@ class TestOpenPosition:
         assert success
         assert 'BTC/EUR' in pm.positions
         assert pm.cash == pytest.approx(100.0 - 10.0 - 0.03, abs=0.01)
+
+    def test_rejects_non_positive_entry_price(self, pm):
+        success, reason = pm.open_position(
+            'BTC/EUR', entry_price=0.0, size=10.0, entry_fee=0.03
+        )
+
+        assert not success
+        assert 'entry price' in reason.lower()
+        assert not pm.positions
 
     def test_entry_size_is_coins_not_eur(self, pm):
         pm.open_position('BTC/EUR', entry_price=50000.0, size=10.0, entry_fee=0.0)

@@ -4,6 +4,7 @@ Enforces hard limits on budget, position sizes, and open positions.
 """
 
 import logging
+import math
 import time
 import sys
 import os
@@ -143,17 +144,24 @@ class PositionManager:
                 count += 1
         return count
     
-    def can_open_position(self, symbol: str, size: float) -> Tuple[bool, str]:
+    def can_open_position(self, symbol: str, size: float,
+                          entry_fee: float = 0.0) -> Tuple[bool, str]:
         """
         Check if a new position can be opened.
         
         Args:
             symbol: Trading pair (plain symbol like BTC/EUR)
             size: Position size in EUR
+            entry_fee: Expected entry fee in EUR
         
         Returns:
             (can_open, reason)
         """
+        if not math.isfinite(size) or size <= 0:
+            return False, f"Invalid position size: {size}"
+        if not math.isfinite(entry_fee) or entry_fee < 0:
+            return False, f"Invalid entry fee: {entry_fee}"
+
         # Check per-symbol limit (supports multiple positions per coin in scalping mode)
         symbol_count = self.count_positions_for_symbol(symbol)
         if symbol_count >= self.MAX_POSITIONS_PER_SYMBOL:
@@ -168,8 +176,9 @@ class PositionManager:
             return False, f"Position size {size} > limit {self.MAX_POSITION_SIZE}"
         
         # Check available balance
-        if size > self.cash:
-            return False, f"Insufficient cash: need {size}, have {self.cash:.2f}"
+        total_cost = size + entry_fee
+        if not math.isfinite(self.cash) or total_cost > self.cash:
+            return False, f"Insufficient cash: need {total_cost:.2f}, have {self.cash:.2f}"
         
         return True, "OK"
     
@@ -191,8 +200,11 @@ class PositionManager:
         if entry_time is None:
             entry_time = int(time.time())
         
+        if not math.isfinite(entry_price) or entry_price <= 0:
+            return False, f"Invalid entry price: {entry_price}"
+
         # Validate
-        can_open, reason = self.can_open_position(symbol, size)
+        can_open, reason = self.can_open_position(symbol, size, entry_fee)
         if not can_open:
             logger.warning(f"Cannot open position for {symbol}: {reason}")
             return False, reason

@@ -823,7 +823,9 @@ class TradingBot:
             return
         
         # Check if position CAN be opened (before placing order)
-        can_open, reason = self.position_manager.can_open_position(signal.symbol, signal.position_size)
+        can_open, reason = self.position_manager.can_open_position(
+            signal.symbol, signal.position_size, entry_fee
+        )
         if not can_open:
             logger.warning(f"Cannot open position for {signal.symbol}: {reason}")
             return

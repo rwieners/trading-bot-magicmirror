@@ -7,13 +7,10 @@ import logging
 import numpy as np
 import pandas as pd
 from typing import Dict, Tuple, List
-from datetime import datetime, timedelta
 
 from config.settings import *
-from broker.models.features import FeatureEngineer
-from broker.strategies.profit_gate_strategy import ProfitGateStrategy
+from broker.strategies.profit_gate_strategy import ProfitGateStrategy, Signal
 from broker.risk.position_manager import PositionManager
-from broker.data.coin_analyzer import CoinAnalyzer
 
 logger = logging.getLogger(__name__)
 
@@ -117,9 +114,7 @@ class Backtester:
             strategy: ProfitGateStrategy instance
         """
         self.strategy = strategy or ProfitGateStrategy()
-        self.feature_engineer = FeatureEngineer(lookback_periods=LOOKBACK_PERIODS)
         self.position_manager = PositionManager(initial_balance=BACKTEST_BUDGET)
-        self.coin_analyzer = CoinAnalyzer()
         self.results = BacktestResults()
     
     def prepare_candle_sequences(self, ohlcv: np.ndarray) -> Tuple[List, List]:
@@ -158,21 +153,42 @@ class Backtester:
         """
         closes = candle_sequence[:, 4]
         lookback_closes = closes[:LOOKBACK_PERIODS]
-        future_closes = closes[LOOKBACK_PERIODS:]
         
-        # Simple SMA-based prediction
+        # Use only historical candles; future candles are reserved for evaluation.
         sma_fast = np.mean(lookback_closes[-5:])  # Last 5 periods
         sma_slow = np.mean(lookback_closes[-20:])  # Last 20 periods
+        predicted_move = (sma_fast - sma_slow) / sma_slow if sma_slow else 0.0
         
-        # Predict based on SMA cross
-        if sma_fast > sma_slow:
-            # Uptrend
-            future_move = np.mean(np.diff(future_closes) / future_closes[:-1])
-        else:
-            # Downtrend
-            future_move = np.mean(np.diff(future_closes) / future_closes[:-1]) * -1
-        
-        return future_move, 0.6  # Fixed confidence for demo
+        return float(predicted_move), 0.6  # Fixed confidence for demo
+
+    def _close_position(self, symbol: str, exit_price: float,
+                        exit_time: int) -> bool:
+        position = self.position_manager.get_position(symbol)
+        if position is None:
+            return False
+
+        self.position_manager.update_position_price(symbol, exit_price)
+        exit_fee = position.current_value * TAKER_FEE
+        closed, trade_stats = self.position_manager.close_position(
+            symbol=symbol,
+            exit_price=exit_price,
+            exit_fee=exit_fee,
+            exit_time=exit_time,
+        )
+        if not closed:
+            return False
+
+        self.results.trades.append({
+            'symbol': symbol,
+            'entry_price': position.entry_price,
+            'exit_price': exit_price,
+            'entry_time': position.entry_time,
+            'exit_time': exit_time,
+            'pnl': trade_stats['net_pnl'],
+            'pnl_pct': trade_stats['pnl_pct'],
+        })
+        logger.debug(f"SELL {symbol} @ {exit_price:.2f}, P&L={trade_stats['net_pnl']:.4f}")
+        return True
     
     def run_backtest(self, symbol: str, ohlcv: np.ndarray,
                     start_idx: int = 0, end_idx: int = None) -> BacktestResults:
@@ -195,23 +211,17 @@ class Backtester:
         self.position_manager = PositionManager(initial_balance=BACKTEST_BUDGET)
         
         # Prepare sequences
-        sequences, timestamps = self.prepare_candle_sequences(ohlcv[start_idx:end_idx])
+        backtest_data = ohlcv[start_idx:end_idx]
+        sequences, timestamps = self.prepare_candle_sequences(backtest_data)
         
         logger.info(f"Running backtest on {symbol} with {len(sequences)} periods")
         
-        positions = {}  # Track open positions
+        positions = set()
         
         for seq_idx, (candle_seq, timestamp) in enumerate(zip(sequences, timestamps)):
-            # Compute features
-            features = self.feature_engineer.compute_features(candle_seq)
-            if features is None:
-                continue
-            
             # Get predicted move
             predicted_move, confidence = self.simulate_prediction(candle_seq)
-            
-            stats = self.feature_engineer.compute_statistics(candle_seq[:LOOKBACK_PERIODS])
-            current_price = stats['price_current']
+            current_price = float(candle_seq[LOOKBACK_PERIODS - 1, 4])
             
             # Record prediction
             self.results.prediction_history.append({
@@ -222,10 +232,21 @@ class Backtester:
                 'price': current_price,
             })
             
-            # Update position prices (for P&L tracking)
+            # Mark positions to market and apply the strategy's fee-aware exit rule.
             if symbol in positions:
-                positions[symbol]['current_price'] = current_price
-                pnl_pct = (current_price - positions[symbol]['entry_price']) / positions[symbol]['entry_price']
+                self.position_manager.update_position_price(symbol, current_price)
+                position = self.position_manager.get_position(symbol)
+                should_sell, _ = self.strategy._validate_sell_signal(
+                    current_drawdown=position.current_drawdown,
+                    unrealized_pnl_pct=position.unrealized_pnl_pct,
+                    unrealized_pnl=position.unrealized_pnl,
+                    current_value=position.current_value,
+                    current_price=current_price,
+                    symbol=symbol,
+                )
+                if should_sell:
+                    if self._close_position(symbol, current_price, timestamp):
+                        positions.remove(symbol)
             
             # Generate signal
             account_stats = self.position_manager.get_account_stats()
@@ -243,59 +264,35 @@ class Backtester:
             
             # Execute signal
             if signal:
-                from broker.strategies.profit_gate_strategy import Signal
-                
                 if signal.signal == Signal.BUY and symbol not in positions:
                     # Open position
-                    entry_fee = current_price * signal.position_size / 100 * MAKER_FEE
-                    self.position_manager.open_position(
+                    entry_fee = signal.position_size * TAKER_FEE
+                    opened, _ = self.position_manager.open_position(
                         symbol=symbol,
                         entry_price=current_price,
                         size=signal.position_size,
                         entry_fee=entry_fee,
                         entry_time=timestamp
                     )
-                    positions[symbol] = {
-                        'entry_price': current_price,
-                        'entry_time': timestamp,
-                        'entry_fee': entry_fee,
-                        'position_size': signal.position_size,
-                    }
-                    logger.debug(f"BUY {symbol} @ {current_price:.2f}")
-                
-                elif signal.signal == Signal.SELL and symbol in positions:
-                    # Close position
-                    pos = positions[symbol]
-                    exit_fee = current_price * pos['position_size'] / 100 * TAKER_FEE
-                    
-                    # Calculate P&L
-                    pnl = (current_price - pos['entry_price']) / pos['entry_price'] * pos['position_size']
-                    
-                    self.position_manager.close_position(
-                        symbol=symbol,
-                        exit_price=current_price,
-                        exit_fee=exit_fee,
-                        exit_time=timestamp
-                    )
-                    
-                    self.results.trades.append({
-                        'symbol': symbol,
-                        'entry_price': pos['entry_price'],
-                        'exit_price': current_price,
-                        'entry_time': pos['entry_time'],
-                        'exit_time': timestamp,
-                        'pnl': pnl,
-                        'pnl_pct': (pnl / pos['position_size']) * 100,
-                    })
-                    
-                    del positions[symbol]
-                    logger.debug(f"SELL {symbol} @ {current_price:.2f}, P&L={pnl:.4f}")
+                    if opened:
+                        positions.add(symbol)
+                        logger.debug(f"BUY {symbol} @ {current_price:.2f}")
             
             # Record balance history
             account_stats = self.position_manager.get_account_stats()
             self.results.balance_history.append(account_stats['current_balance'])
             self.results.equity_history.append(account_stats['current_balance'])
             self.results.drawdown_history.append(account_stats['max_drawdown'] * 100)
+
+        if symbol in positions and len(backtest_data):
+            final_candle = backtest_data[-1]
+            final_price = float(final_candle[4])
+            final_timestamp = int(final_candle[0])
+            if self._close_position(symbol, final_price, final_timestamp):
+                account_stats = self.position_manager.get_account_stats()
+                self.results.balance_history.append(account_stats['current_balance'])
+                self.results.equity_history.append(account_stats['current_balance'])
+                self.results.drawdown_history.append(account_stats['max_drawdown'] * 100)
         
         logger.info(f"Backtest completed: {len(self.results.trades)} trades")
         return self.results
